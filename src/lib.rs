@@ -91,28 +91,58 @@ fn process_file<W: std::io::Write>(
     Ok(())
 }
 
-pub fn unpack<R: Read>(reader: R, output_dir: PathBuf) -> Result<()> {
+pub fn unpack<R: Read>(reader: R, input_path: &Path, output_dir: PathBuf) -> Result<()> {
     let mut xml_reader = Reader::from_reader(BufReader::new(reader));
     let mut buf = Vec::new();
+
+    // This variable was missing. It tracks which file we are currently writing to.
     let mut current_path: Option<PathBuf> = None;
 
+    // 1. Get the Absolute Path of the input file (so we can compare safely)
+    // We use unwrap_or to be safe if the file is virtual/stdin.
+    let input_abs = std::fs::canonicalize(input_path).unwrap_or(input_path.to_path_buf());
+
+    // 2. Ensure output dir exists and get ITS absolute path
     fs::create_dir_all(&output_dir)?;
+    let output_abs = std::fs::canonicalize(&output_dir)?;
 
     loop {
         match xml_reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"file" => {
                 if let Some(attr) = e.try_get_attribute("path")? {
-                    let path_str = String::from_utf8_lossy(&attr.value).to_string();
-                    let full_path = output_dir.join(path_str);
-                    if let Some(parent) = full_path.parent() {
+                    let raw_path = String::from_utf8_lossy(&attr.value).to_string();
+
+                    // Mac/Linux Compatibility: Force forward slashes
+                    let clean_path = raw_path.replace('\\', "/");
+
+                    // 3. Construct the absolute target path
+                    let target_abs = output_abs.join(&clean_path);
+
+                    // --- COLLISION CHECK ---
+                    // If the file we are about to write is the same one we are reading...
+                    if target_abs == input_abs {
+                        println!(
+                            "⚠️  Skipping: '{}' (Cannot overwrite the active bundle file)",
+                            clean_path
+                        );
+                        current_path = None; // Ensure we don't write data for this file
+                        continue;
+                    }
+                    // -----------------------
+
+                    if let Some(parent) = target_abs.parent() {
                         fs::create_dir_all(parent)?;
                     }
 
-                    File::create(&full_path)?;
-                    current_path = Some(full_path);
+                    // Create/Truncate the file
+                    File::create(&target_abs)?;
+
+                    // Update the state so subsequent Text/CData events know where to write
+                    current_path = Some(target_abs);
                 }
             }
 
+            // Append Content (CData)
             Ok(Event::CData(e)) => {
                 if let Some(path) = &current_path {
                     let mut file = OpenOptions::new().append(true).open(path)?;
@@ -120,6 +150,7 @@ pub fn unpack<R: Read>(reader: R, output_dir: PathBuf) -> Result<()> {
                 }
             }
 
+            // Append Content (Standard Text)
             Ok(Event::Text(e)) => {
                 if let Some(path) = &current_path {
                     let mut file = OpenOptions::new().append(true).open(path)?;
@@ -127,13 +158,16 @@ pub fn unpack<R: Read>(reader: R, output_dir: PathBuf) -> Result<()> {
                 }
             }
 
+            // End of File Tag
             Ok(Event::End(ref e)) if e.name().as_ref() == b"file" => {
                 current_path = None;
             }
+
             Ok(Event::Eof) => break,
             Err(e) => return Err(e.into()),
             _ => (),
         }
+        buf.clear();
     }
     Ok(())
 }

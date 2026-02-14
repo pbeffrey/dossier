@@ -147,7 +147,10 @@ fn main() -> Result<()> {
                 input.display(),
                 destination.display()
             );
-            unpack(file, destination)?;
+
+            // Pass '&input' as the second argument
+            unpack(file, &input, destination)?;
+
             println!("Done! 📂");
         }
         Commands::List { input } => {
