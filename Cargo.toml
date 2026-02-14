@@ -1,0 +1,14 @@
+[package]
+name = "dossier"
+version = "0.1.0"
+description = "The Resilient Context Bundler for AI Agents."
+license = "MIT"
+repository = "https://github.com/pbeffrey/dossier"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+quick-xml = { version = "0.31", features = ["serialize"] }
+ignore = "0.4"
+glob = "0.3"

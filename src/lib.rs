@@ -1,0 +1,202 @@
+use anyhow::{Context, Result};
+use ignore::WalkBuilder;
+use quick_xml::events::{BytesCData, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::reader::Reader;
+use quick_xml::writer::Writer;
+use std::collections::HashSet; // For deduplication
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+const HEADER_INSTRUCTIONS: &str = include_str!("instructions.txt");
+
+pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W) -> Result<()> {
+    let mut final_writer = BufWriter::new(writer);
+
+    // Write Header
+    final_writer.write_all(HEADER_INSTRUCTIONS.as_bytes())?;
+
+    let mut xml_writer = Writer::new(Cursor::new(Vec::new()));
+    xml_writer.write_event(Event::Start(BytesStart::new("dossier")))?;
+
+    // Track seen files to prevent duplicates
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    for target in targets {
+        if !target.exists() {
+            // If user explicitly asked for a file that's missing, warn them
+            println!("⚠️  Warning: '{}' not found. Skipping.", target.display());
+            continue;
+        }
+
+        if target.is_file() {
+            // CASE A: Explicit File
+            process_file(&target, &mut xml_writer, &mut seen_paths)?;
+        } else if target.is_dir() {
+            // CASE B: Directory -> Walk it recursively
+            let walker = WalkBuilder::new(&target)
+                .hidden(false)
+                .git_ignore(true)
+                .add_custom_ignore_filename(".dossier_ignore")
+                .build();
+
+            for result in walker {
+                let entry = result?;
+                let path = entry.path();
+                if path.is_file() {
+                    process_file(path, &mut xml_writer, &mut seen_paths)?;
+                }
+            }
+        }
+    }
+
+    xml_writer.write_event(Event::End(BytesEnd::new("dossier")))?;
+    let result = xml_writer.into_inner().into_inner();
+    final_writer.write_all(&result)?;
+
+    Ok(())
+}
+
+// Helper to write a single file entry safely
+fn process_file<W: std::io::Write>(
+    path: &Path,
+    xml_writer: &mut Writer<W>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    // 1. Canonicalize to ensure we spot duplicates (e.g. "./main.rs" vs "main.rs")
+    let canonical = fs::canonicalize(path).unwrap_or(path.to_path_buf());
+
+    if seen.contains(&canonical) {
+        return Ok(()); // Already packed this file
+    }
+    seen.insert(canonical);
+
+    // 2. Read
+    if let Ok(content_str) = fs::read_to_string(path) {
+        // Make path relative to Current Working Directory for cleaner XML
+        let cwd = std::env::current_dir()?;
+        let rel_path = path.strip_prefix(&cwd).unwrap_or(path);
+        let path_str = rel_path.to_string_lossy().replace('\\', "/");
+
+        // 3. Write
+        let mut elem = BytesStart::new("file");
+        elem.push_attribute(("path", path_str.as_ref()));
+        xml_writer.write_event(Event::Start(elem))?;
+
+        // The CDATA split trick
+        let safe_content = content_str.replace("]]>", "]]]]><![CDATA[>");
+        xml_writer.write_event(Event::CData(BytesCData::new(&safe_content)))?;
+        xml_writer.write_event(Event::End(BytesEnd::new("file")))?;
+    }
+    Ok(())
+}
+
+pub fn unpack<R: Read>(reader: R, output_dir: PathBuf) -> Result<()> {
+    let mut xml_reader = Reader::from_reader(BufReader::new(reader));
+    let mut buf = Vec::new();
+    let mut current_path: Option<PathBuf> = None;
+
+    fs::create_dir_all(&output_dir)?;
+
+    loop {
+        match xml_reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"file" => {
+                if let Some(attr) = e.try_get_attribute("path")? {
+                    let path_str = String::from_utf8_lossy(&attr.value).to_string();
+                    let full_path = output_dir.join(path_str);
+                    if let Some(parent) = full_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+
+                    File::create(&full_path)?;
+                    current_path = Some(full_path);
+                }
+            }
+
+            Ok(Event::CData(e)) => {
+                if let Some(path) = &current_path {
+                    let mut file = OpenOptions::new().append(true).open(path)?;
+                    file.write_all(&e.into_inner())?;
+                }
+            }
+
+            Ok(Event::Text(e)) => {
+                if let Some(path) = &current_path {
+                    let mut file = OpenOptions::new().append(true).open(path)?;
+                    file.write_all(e.unescape()?.as_bytes())?;
+                }
+            }
+
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"file" => {
+                current_path = None;
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.into()),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub fn list<R: Read>(reader: R) -> Result<()> {
+    let mut xml_reader = Reader::from_reader(BufReader::new(reader));
+    let mut buf = Vec::new();
+
+    let mut current_path: Option<String> = None;
+    let mut current_size: usize = 0;
+    let mut total_files = 0;
+    let mut total_bytes: usize = 0;
+
+    println!("{:<60} | {:>10}", "FILE PATH", "SIZE");
+    println!("{:-<60}-|-{:-<10}", "", "");
+
+    loop {
+        match xml_reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"file" => {
+                if let Some(attr) = e.try_get_attribute("path")? {
+                    current_path = Some(String::from_utf8_lossy(&attr.value).to_string());
+                    current_size = 0;
+                }
+            }
+            Ok(Event::CData(data)) => {
+                if current_path.is_some() {
+                    current_size += data.len();
+                }
+            }
+            Ok(Event::Text(data)) => {
+                if current_path.is_some() {
+                    current_size += data.unescape()?.len();
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"file" => {
+                if let Some(path) = current_path.take() {
+                    println!("{:<60} | {:>10}", path, format_size(current_size));
+                    total_files += 1;
+                    total_bytes += current_size;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(e.into()),
+            _ => (),
+        }
+        buf.clear();
+    }
+
+    println!("{:-<73}", "");
+    println!("Total: {} files, {}", total_files, format_size(total_bytes));
+
+    Ok(())
+}
+
+fn format_size(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * KB;
+
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
+}
