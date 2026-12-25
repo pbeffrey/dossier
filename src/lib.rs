@@ -1,6 +1,8 @@
+mod skeleton;
+
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
-use quick_xml::events::{BytesCData, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesCData, BytesEnd, BytesStart, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 use std::collections::HashSet; // For deduplication
@@ -10,14 +12,21 @@ use std::path::{Path, PathBuf};
 
 const HEADER_INSTRUCTIONS: &str = include_str!("instructions.txt");
 
-pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W) -> Result<()> {
+pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W, calling_only: bool) -> Result<()> {
     let mut final_writer = BufWriter::new(writer);
 
     // Write Header
     final_writer.write_all(HEADER_INSTRUCTIONS.as_bytes())?;
 
     let mut xml_writer = Writer::new(Cursor::new(Vec::new()));
-    xml_writer.write_event(Event::Start(BytesStart::new("dossier")))?;
+    let mut root = BytesStart::new("dossier");
+    if calling_only {
+        root.push_attribute(("mode", "calling-only"));
+    }
+    xml_writer.write_event(Event::Start(root))?;
+
+    // Hoist cwd outside the file loop
+    let cwd = std::env::current_dir()?;
 
     // Track seen files to prevent duplicates
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
@@ -31,7 +40,13 @@ pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W) -> Result<()> {
 
         if target.is_file() {
             // CASE A: Explicit File
-            process_file(&target, &mut xml_writer, &mut seen_paths)?;
+            process_file(
+                &target,
+                &cwd,
+                calling_only,
+                &mut xml_writer,
+                &mut seen_paths,
+            )?;
         } else if target.is_dir() {
             // CASE B: Directory -> Walk it recursively
             let walker = WalkBuilder::new(&target)
@@ -44,7 +59,7 @@ pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W) -> Result<()> {
                 let entry = result?;
                 let path = entry.path();
                 if path.is_file() {
-                    process_file(path, &mut xml_writer, &mut seen_paths)?;
+                    process_file(path, &cwd, calling_only, &mut xml_writer, &mut seen_paths)?;
                 }
             }
         }
@@ -60,6 +75,8 @@ pub fn pack<W: Write>(targets: Vec<PathBuf>, writer: W) -> Result<()> {
 // Helper to write a single file entry safely
 fn process_file<W: std::io::Write>(
     path: &Path,
+    cwd: &Path,
+    calling_only: bool,
     xml_writer: &mut Writer<W>,
     seen: &mut HashSet<PathBuf>,
 ) -> Result<()> {
@@ -73,9 +90,17 @@ fn process_file<W: std::io::Write>(
 
     // 2. Read
     if let Ok(content_str) = fs::read_to_string(path) {
+        let payload = if calling_only {
+            match skeleton::extract_skeleton(path, &content_str) {
+                Some(skel) => skel,
+                None => return Ok(()),
+            }
+        } else {
+            content_str
+        };
+
         // Make path relative to Current Working Directory for cleaner XML
-        let cwd = std::env::current_dir()?;
-        let rel_path = path.strip_prefix(&cwd).unwrap_or(path);
+        let rel_path = path.strip_prefix(cwd).unwrap_or(path);
         let path_str = rel_path.to_string_lossy().replace('\\', "/");
 
         // 3. Write
@@ -84,7 +109,7 @@ fn process_file<W: std::io::Write>(
         xml_writer.write_event(Event::Start(elem))?;
 
         // The CDATA split trick
-        let safe_content = content_str.replace("]]>", "]]]]><![CDATA[>");
+        let safe_content = payload.replace("]]]]><![CDATA[>", "]]]]]]><![CDATA[><![CDATA[>");
         xml_writer.write_event(Event::CData(BytesCData::new(&safe_content)))?;
         xml_writer.write_event(Event::End(BytesEnd::new("file")))?;
     }
@@ -108,6 +133,17 @@ pub fn unpack<R: Read>(reader: R, input_path: &Path, output_dir: PathBuf) -> Res
 
     loop {
         match xml_reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"dossier" => {
+                if let Some(mode) = e.try_get_attribute("mode")? {
+                    if mode.value.as_ref() == b"calling-only" {
+                        anyhow::bail!(
+                            "Refusing to unpack '{}' (mode=\"calling-only\"). Calling-only bundles cannot be unpacked.",
+                            input_path.display()
+                        );
+                    }
+                }
+            }
+
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"file" => {
                 if let Some(attr) = e.try_get_attribute("path")? {
                     let raw_path = String::from_utf8_lossy(&attr.value).to_string();

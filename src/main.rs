@@ -29,6 +29,10 @@ enum Commands {
         /// Overwrite the output file if it exists without asking
         #[arg(short, long)]
         force: bool,
+
+        /// Extract skeletons/signatures only (Rust, C++, JS); unpack is disabled
+        #[arg(long)]
+        calling_only: bool,
     },
     /// Unpack an XML bundle into files
     Unpack {
@@ -60,6 +64,7 @@ fn main() -> Result<()> {
             sources,
             output,
             force,
+            calling_only,
         } => {
             // --- SAFETY CHECK 1: Output Overwrite ---
             if output.exists() && !force {
@@ -103,12 +108,13 @@ fn main() -> Result<()> {
             }
 
             println!(
-                "Packing {} targets into '{}'...",
+                "Packing {} targets into '{}'{}...",
                 final_paths.len(),
-                output.display()
+                output.display(),
+                if calling_only { " (calling-only)" } else { "" }
             );
             let file = std::fs::File::create(&output)?;
-            pack(final_paths, file)?;
+            pack(final_paths, file, calling_only)?;
             println!("Done! 📦");
         }
         Commands::Unpack {

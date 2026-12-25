@@ -21,3 +21,11 @@
     python3 -c "import xml.etree.ElementTree as E, os; [os.makedirs(os.path.dirname(f.get('path')), exist_ok=True) or open(f.get('path'),'w').write(f.text) for f in E.parse('bundle.xml').findall('file')]"
 =============================================================================
 -->
+
+Additions for V2
+
+* dossier pack . --calling-only -o map.xml   → small outline with line numbers.
+
+* dossier unpack map.xml -d /tmp/test        → hard error, zero files written.
+
+* dossier pack . -o bundle.xml               → unchanged lossless Time Capsule archive.   
