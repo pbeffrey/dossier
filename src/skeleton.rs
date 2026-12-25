@@ -32,8 +32,7 @@ pub fn extract_skeleton(path: &Path, content: &str) -> Option<String> {
 }
 
 fn is_vendor_or_minified(file_name: &str) -> bool {
-    file_name == "clipper.js"
-        || file_name.ends_with(".min.js")
+    file_name.ends_with(".min.js")
         || file_name.ends_with(".bundle.js")
         || file_name.contains(".min.")
 }
